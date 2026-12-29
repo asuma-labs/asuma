@@ -67,6 +67,8 @@ export const smsg = async (conn, m, store) => {
             if (jid) m.sender = jid;
         }
 
+        m.senderLid = m.isGroup ? (m.key.participant || '') : (m.key.remoteJid || '');
+
         if (m.isGroup) {
             if (m.key.participantAlt) {
                 m.participant = m.key.participantAlt;
@@ -77,6 +79,7 @@ export const smsg = async (conn, m, store) => {
                 m.participant = m.sender;
             }
             m.participant = conn.decodeJid(m.participant || '');
+            m.participantLid = m.key.participant || '';
 
             if (m.participant && m.participant.endsWith('@lid')) {
                 const jid = await lidConverter.lidToJid(m.participant);
@@ -189,19 +192,21 @@ export const smsg = async (conn, m, store) => {
             if (!text) return text;
             let newText = text;
             const mentionPattern = /@(\d+)\b/g;
-            for (const match of [...text.matchAll(mentionPattern)]) {
-                const number = match[1];
+            const uniqueNumbers = [...new Set([...text.matchAll(mentionPattern)].map(match => match[1]))];
+            for (const number of uniqueNumbers) {
                 const possibleJid = await lidConverter.lidToJid(number + '@lid');
                 if (possibleJid && possibleJid !== number + '@lid') {
-                    newText = newText.replace(`@${number}`, `@${possibleJid.split('@')[0]}`);
+                    newText = newText.replace(new RegExp(`@${number}`, 'g'), `@${possibleJid.split('@')[0]}`);
                 }
             }
             return newText;
         };
 
-        if (m.body && m.mentionedJid?.length) {
+        if (m.body) {
             m.originalBody = m.body;
             m.body = await convertMentions(m.body);
+            if (m.message?.extendedTextMessage?.text) m.message.extendedTextMessage.text = m.body;
+            if (m.message?.conversation) m.message.conversation = m.body;
         }
 
         if (m.quoted) {
@@ -258,9 +263,11 @@ export const smsg = async (conn, m, store) => {
                     m.quoted.mentionedJid = [];
                 }
 
-                if (m.quoted.text && m.quoted.mentionedJid?.length) {
+                if (m.quoted.text) {
                     m.quoted.originalText = m.quoted.text;
                     m.quoted.text = await convertMentions(m.quoted.text);
+                    if (m.quoted.extendedTextMessage?.text) m.quoted.extendedTextMessage.text = m.quoted.text;
+                    if (m.quoted.conversation) m.quoted.conversation = m.quoted.text;
                 }
 
                 if (m.isGroup && m.quoted.sender) {
