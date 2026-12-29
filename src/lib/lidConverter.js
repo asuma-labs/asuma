@@ -1,168 +1,250 @@
-// src/lib/lidConverter.js
+import { mkdirSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const require = createRequire(import.meta.url);
+const Database = process.versions.bun
+    ? require('bun:sqlite').Database
+    : require('node:sqlite').DatabaseSync;
+
+const defaultDbPath = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'database', 'lid.db');
+
 class LidConverter {
-    constructor() {
-        this.cache = new Map();      
-        this.mapping = new Map();          
-        this.reverseMapping = new Map();       
-
-        this.githubUrl = 'https://raw.githubusercontent.com/asuma-labs/database/refs/heads/main/userLinks-2.json';
-        
-        this.lastFetch = 0;
-        this.fetchInterval = 60 * 60 * 1000;   
-        this.cacheTimeout = 10 * 60 * 1000;  
-
-        this.isFetching = false;
+    constructor(dbPath = defaultDbPath) {
+        this.cache = new Map();
+        this.cacheTTL = 60 * 60 * 1000;
+        this.dbPath = dbPath;
+        mkdirSync(dirname(dbPath), { recursive: true });
+        this.db = new Database(dbPath);
+        this.db.exec('PRAGMA journal_mode = DELETE; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;');
+        this.db.exec('CREATE TABLE IF NOT EXISTS user_links (lid TEXT PRIMARY KEY, jid TEXT NOT NULL, updated_at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS idx_user_links_jid ON user_links (jid);');
+        this.statements = {
+            count: this.db.prepare('SELECT COUNT(*) AS count FROM user_links'),
+            all: this.db.prepare('SELECT lid, jid FROM user_links'),
+            byLid: this.db.prepare('SELECT jid FROM user_links WHERE lid = ?'),
+            byJid: this.db.prepare('SELECT lid FROM user_links WHERE jid = ? LIMIT 1'),
+            upsert: this.db.prepare('INSERT INTO user_links (lid, jid, updated_at) VALUES (?, ?, ?) ON CONFLICT(lid) DO UPDATE SET jid = excluded.jid, updated_at = excluded.updated_at'),
+            insertIgnore: this.db.prepare('INSERT OR IGNORE INTO user_links (lid, jid, updated_at) VALUES (?, ?, ?)'),
+            remove: this.db.prepare('DELETE FROM user_links WHERE lid = ?')
+        };
+        this.preloadCache();
     }
 
-    async fetchFromGitHub(force = false) {
-        if (this.isFetching) return;
-        if (!force && Date.now() - this.lastFetch < this.fetchInterval) return;
-
-        this.isFetching = true;
-
+    _transaction(callback) {
+        this.db.exec('BEGIN');
         try {
-            const controller = new AbortController();
-            const timeout = setTimeout(() => controller.abort(), 8000);
-
-            const res = await fetch(this.githubUrl, {
-                signal: controller.signal,
-                headers: { 'User-Agent': 'AsumaBot/1.0' }
-            });
-
-            clearTimeout(timeout);
-
-            if (!res.ok) throw new Error(`HTTP ${res.status}`);
-
-            const data = await res.json();
-            this.mapping.clear();
-            this.reverseMapping.clear();
-
-            for (const [key, value] of Object.entries(data || {})) {
-                const lid = value.lid || key;
-                const jid = value.jid;
-
-                if (lid && jid) {
-                    this.mapping.set(lid, jid);
-                    this.reverseMapping.set(jid, lid);
-                }
-            }
-
-            this.lastFetch = Date.now();
-            console.log(`✅ LidConverter: Loaded ${this.mapping.size} mappings`);
+            callback();
+            this.db.exec('COMMIT');
         } catch (err) {
-            console.error('❌ LidConverter fetch failed:', err.message);
-        } finally {
-            this.isFetching = false;
+            this.db.exec('ROLLBACK');
+            throw err;
         }
     }
 
+    _normalizeLid(lid) {
+        if (!lid || typeof lid !== 'string') return null;
+        const value = lid.trim();
+        if (/^\d+$/.test(value)) return `${value}@lid`;
+        return /^\d+@lid$/.test(value) ? value : null;
+    }
+
+    _normalizeJid(jid) {
+        if (!jid || typeof jid !== 'string') return null;
+        const value = jid.trim();
+        if (/^\d+$/.test(value)) return `${value}@s.whatsapp.net`;
+        return /^\d+@s\.whatsapp\.net$/.test(value) ? value : null;
+    }
+
+    _getCache(lid) {
+        const cached = this.cache.get(lid);
+        if (cached && Date.now() - cached.ts < this.cacheTTL) return cached.jid;
+        if (cached) this.cache.delete(lid);
+        return null;
+    }
+
+    _setCache(lid, jid) {
+        this.cache.set(lid, { jid, ts: Date.now() });
+    }
+
     async ensureLoaded() {
-        if (this.mapping.size === 0 || Date.now() - this.lastFetch > this.fetchInterval) {
-            await this.fetchFromGitHub();
+    }
+
+    async saveLid(lid, jid) {
+        try {
+            const normalizedLid = this._normalizeLid(lid);
+            const normalizedJid = this._normalizeJid(jid);
+            if (!normalizedLid || !normalizedJid) return false;
+            if (this._getCache(normalizedLid) === normalizedJid) return true;
+            const existing = this.statements.byLid.get(normalizedLid);
+            if (existing?.jid === normalizedJid) {
+                this._setCache(normalizedLid, normalizedJid);
+                return true;
+            }
+            this.statements.upsert.run(normalizedLid, normalizedJid, Date.now());
+            this._setCache(normalizedLid, normalizedJid);
+            return true;
+        } catch (err) {
+            console.error('saveLid error:', err.message);
+            return false;
+        }
+    }
+
+    async saveBatchLid(lidsArray) {
+        try {
+            if (!Array.isArray(lidsArray) || lidsArray.length === 0) return false;
+            const items = [];
+            for (const item of lidsArray) {
+                const lid = this._normalizeLid(item?.lid);
+                const jid = this._normalizeJid(item?.jid);
+                if (lid && jid) items.push([lid, jid]);
+            }
+            if (items.length === 0) return false;
+            const now = Date.now();
+            this._transaction(() => {
+                for (const [lid, jid] of items) this.statements.upsert.run(lid, jid, now);
+            });
+            for (const [lid, jid] of items) this._setCache(lid, jid);
+            return true;
+        } catch (err) {
+            console.error('saveBatchLid error:', err.message);
+            return false;
+        }
+    }
+
+    preloadCache() {
+        try {
+            const rows = this.statements.all.all();
+            const now = Date.now();
+            this.cache.clear();
+            for (const row of rows) this.cache.set(row.lid, { jid: row.jid, ts: now });
+            console.log(`[LID] Cache loaded: ${rows.length} entries`);
+            return rows.length;
+        } catch (err) {
+            console.error('preloadCache error:', err.message);
+            return 0;
+        }
+    }
+
+    async deleteLid(lid) {
+        try {
+            const normalizedLid = this._normalizeLid(lid);
+            if (!normalizedLid) return false;
+            this.statements.remove.run(normalizedLid);
+            this.cache.delete(normalizedLid);
+            return true;
+        } catch (err) {
+            console.error('deleteLid error:', err.message);
+            return false;
+        }
+    }
+
+    async saveIfNew(lid, jid) {
+        try {
+            const normalizedLid = this._normalizeLid(lid);
+            const normalizedJid = this._normalizeJid(jid);
+            if (!normalizedLid || !normalizedJid) return false;
+            if (this._getCache(normalizedLid)) return false;
+            const result = this.statements.insertIgnore.run(normalizedLid, normalizedJid, Date.now());
+            const existing = this.statements.byLid.get(normalizedLid);
+            if (existing?.jid) this._setCache(normalizedLid, existing.jid);
+            return result.changes > 0;
+        } catch (err) {
+            console.error('saveIfNew error:', err.message);
+            return false;
         }
     }
 
     async lidToJid(lid) {
         if (!lid || typeof lid !== 'string') return lid;
-        
-        if (lid.endsWith('@s.whatsapp.net') || lid.endsWith('@g.us')) {
+        if (lid.endsWith('@s.whatsapp.net') || lid.endsWith('@g.us')) return lid;
+        const normalizedLid = this._normalizeLid(lid);
+        if (!normalizedLid) return lid;
+        const cached = this._getCache(normalizedLid);
+        if (cached) return cached;
+        try {
+            const row = this.statements.byLid.get(normalizedLid);
+            if (row?.jid) {
+                this._setCache(normalizedLid, row.jid);
+                return row.jid;
+            }
+            const fallback = global.db?.userLinks?.[normalizedLid]?.jid || global.db?.userLinks?.[normalizedLid.replace('@lid', '')]?.jid;
+            if (fallback) {
+                const normalizedJid = this._normalizeJid(fallback);
+                if (normalizedJid) {
+                    await this.saveLid(normalizedLid, normalizedJid);
+                    return normalizedJid;
+                }
+            }
+            return lid;
+        } catch (err) {
+            console.error('lidToJid error:', err.message);
             return lid;
         }
-        
-        const cached = this.cache.get(lid);
-        if (cached && Date.now() - cached.timestamp < this.cacheTimeout) {
-            return cached.jid;
-        }
-
-        await this.ensureLoaded();
-
-        let jid = this.mapping.get(lid);
-        if (!jid && lid.endsWith('@lid')) {
-            jid = this.mapping.get(lid.replace('@lid', ''));
-        }
-        if (!jid && global.db?.userLinks?.[lid]?.jid) {
-            jid = global.db.userLinks[lid].jid;
-        }
-
-        if (jid) {
-            this.cache.set(lid, { jid, timestamp: Date.now() });
-        }
-
-        return jid || lid;
     }
 
     async jidToLid(jid) {
         if (!jid || typeof jid !== 'string') return jid;
-        
         if (jid.endsWith('@lid')) return jid;
-
-        await this.ensureLoaded();
-
-        let lid = this.reverseMapping.get(jid);
-
-        if (!lid && jid.endsWith('@s.whatsapp.net')) {
-            const number = jid.replace('@s.whatsapp.net', '');
-            for (const [l, j] of this.mapping) {
-                if (j.includes(number)) {
-                    lid = l;
-                    break;
-                }
+        const normalizedJid = this._normalizeJid(jid);
+        if (!normalizedJid) return jid;
+        try {
+            const row = this.statements.byJid.get(normalizedJid);
+            if (row?.lid) {
+                this._setCache(row.lid, normalizedJid);
+                return row.lid;
             }
+            return jid;
+        } catch (err) {
+            console.error('jidToLid error:', err.message);
+            return jid;
         }
-
-        if (!lid && global.db?.userLinks) {
-            for (const [l, data] of Object.entries(global.db.userLinks)) {
-                if (data.jid === jid) {
-                    lid = l;
-                    break;
-                }
-            }
-        }
-
-        return lid || jid;
     }
 
     async getPushName(lid) {
-        await this.ensureLoaded();
-        return global.db?.userLinks?.[lid]?.pushName || null;
+        const normalizedLid = this._normalizeLid(lid);
+        if (!normalizedLid) return null;
+        return global.db?.userLinks?.[normalizedLid]?.pushName || global.db?.userLinks?.[normalizedLid.replace('@lid', '')]?.pushName || null;
     }
 
     async hasLid(lid) {
-        if (!lid) return false;
-        await this.ensureLoaded();
+        const normalizedLid = this._normalizeLid(lid);
+        if (!normalizedLid) return false;
+        if (this._getCache(normalizedLid)) return true;
         try {
-            if (this.mapping.has(lid)) return true;
-            if (lid.endsWith('@lid')) {
-                const withoutSuffix = lid.replace('@lid', '');
-                if (this.mapping.has(withoutSuffix)) return true;
-            }
-            return false;
+            const row = this.statements.byLid.get(normalizedLid);
+            if (row?.jid) this._setCache(normalizedLid, row.jid);
+            return Boolean(row);
         } catch (err) {
-            console.error('hasLid error:', err);
+            console.error('hasLid error:', err.message);
             return false;
         }
     }
 
     async batchToJid(ids) {
-        await this.ensureLoaded();
-        return Promise.all(ids.map(id => this.lidToJid(id)));
+        if (!Array.isArray(ids)) return [];
+        return Promise.all(ids.map((id) => this.lidToJid(id)));
     }
 
     async batchToLid(ids) {
-        await this.ensureLoaded();
-        return Promise.all(ids.map(id => this.jidToLid(id)));
+        if (!Array.isArray(ids)) return [];
+        return Promise.all(ids.map((id) => this.jidToLid(id)));
     }
 
     async refresh() {
-        await this.fetchFromGitHub(true);
+        this.preloadCache();
     }
 
     clearCache() {
         this.cache.clear();
     }
+
+    close() {
+        this.db.close();
+    }
 }
 
 const lidConverter = new LidConverter();
 
-export { lidConverter };
+export { LidConverter, lidConverter };
 export default lidConverter;
