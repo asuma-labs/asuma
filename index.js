@@ -1,43 +1,46 @@
 import chalk from 'chalk';
 import pino from 'pino';
 import readline from 'readline';
-import { Boom } from '@hapi/boom';
+import { mkdirSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { dirname } from 'node:path';
 import makeWASocket, {
+    useSqliteAuthState,
     useMultiFileAuthState,
     DisconnectReason,
     makeCacheableSignalKeyStore,
     jidDecode,
     Browsers,
-    fetchLatestBaileysVersion,
+    proto,
 } from '@whiskeysockets/baileys';
-import { config } from './config.js';
+import { config, init } from './config.js';
 import { setupBot } from './src/lib/setup.js';
 import { smsg } from './src/core/serialize.js';
-import { useSQLiteAuthState } from './src/auth/index.js';
+import { lidConverter } from './src/lib/lidConverter.js';
+
+const require = createRequire(import.meta.url);
 
 process.on('uncaughtException', (err) => console.log('❌ Uncaught Exception:', err));
 process.on('unhandledRejection', (reason) => console.log('❌ Unhandled Rejection:', reason));
 
 const USE_PAIRING_CODE = true;
-const RECONNECT_DELAY_MS = 3000;
-const MAX_RAM_MB = 1800;
-const WATCHDOG_INTERVAL_MS = 60000;
+const MESSAGE_STORE_LIMIT = 1024;
+const GROUP_CACHE_TTL_MS = 5 * 60 * 1000;
 
 const FATAL_REASONS = {
-    [DisconnectReason.badSession]: 'Session rusak, hapus folder auth dan restart.',
+    [DisconnectReason.badSession]: 'Session rusak. Periksa session sebelum pairing ulang.',
     [DisconnectReason.connectionReplaced]: 'Sesi digantikan oleh koneksi baru.',
-    [DisconnectReason.loggedOut]: 'Bot di-logout. Hapus folder auth dan restart.',
-};
-
-const RECONNECT_REASONS = {
-    [DisconnectReason.connectionClosed]: 'Koneksi ditutup, menyambung ulang...',
-    [DisconnectReason.connectionLost]: 'Koneksi terputus, menyambung ulang...',
-    [DisconnectReason.restartRequired]: 'Restart diperlukan, menyambung ulang...',
-    [DisconnectReason.timedOut]: 'Koneksi timeout, menyambung ulang...',
+    [DisconnectReason.loggedOut]: 'Bot di-logout. Pairing ulang diperlukan.',
+    [DisconnectReason.forbidden]: 'Akun ditolak WhatsApp. Periksa akun bot.',
+    [DisconnectReason.multideviceMismatch]: 'Versi multi-device tidak cocok.',
 };
 
 let pairingNumber = null;
 let handlerModule = null;
+let authHandle = null;
+let socket = null;
+const groupCache = new Map();
+const messageStore = new Map();
 
 const ask = (query) => new Promise((resolve) => {
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
@@ -72,10 +75,26 @@ const requestPairing = async (Ditss) => {
     if (!pairingNumber) {
         const input = await ask(chalk.blue('Masukkan nomor WhatsApp bot:\nNomor: '));
         pairingNumber = input.trim().replace(/[^0-9]/g, '');
+        if (pairingNumber.length < 8 || pairingNumber.length > 15) {
+            pairingNumber = null;
+            throw new Error('Nomor harus format internasional 8-15 digit.');
+        }
     }
     console.log(chalk.yellow('Meminta kode pairing...'));
     const code = await Ditss.requestPairingCode(pairingNumber);
     console.log(chalk.green(`\nKode pairing: ${code}\n`));
+};
+
+const messageStoreKey = (key) => `${key.remoteJid}:${key.id}:${key.fromMe ? 'me' : 'them'}`;
+
+const rememberMessage = (mek) => {
+    if (!mek?.key?.id || !mek.message) return;
+    const key = messageStoreKey(mek.key);
+    messageStore.delete(key);
+    messageStore.set(key, mek.message);
+    while (messageStore.size > MESSAGE_STORE_LIMIT) {
+        messageStore.delete(messageStore.keys().next().value);
+    }
 };
 
 const handleStatus = async (Ditss, mek) => {
@@ -98,7 +117,7 @@ const handleMessage = async (Ditss, mek, chatUpdate) => {
     if (!mek.message) return;
 
     if (mek.key?.remoteJid === 'status@broadcast') {
-        await handleStatus(Ditss, mek);
+        handleStatus(Ditss, mek).catch(() => {});
         return;
     }
 
@@ -106,42 +125,130 @@ const handleMessage = async (Ditss, mek, chatUpdate) => {
     if (!Ditss.public && !mek.key.fromMe && chatUpdate.type === 'notify') return;
 
     const m = await smsg(Ditss, mek, null);
+    Ditss.saveUserLink(m).catch(() => {});
     const handler = await getHandler();
     handler(Ditss, m, chatUpdate, null);
 };
 
-const handleConnectionClose = (Ditss, lastDisconnect) => {
-    const reason = new Boom(lastDisconnect?.error)?.output?.statusCode;
-    console.log(chalk.red(`Koneksi tertutup. Alasan: ${reason}`));
+const setupGroupCache = (Ditss) => {
+    const fetchMetadata = Ditss.groupMetadata.bind(Ditss);
 
+    Ditss.groupMetadata = (jid) => {
+        const hit = groupCache.get(jid);
+        if (hit && Date.now() - hit.time < GROUP_CACHE_TTL_MS) return hit.data;
+
+        const data = fetchMetadata(jid);
+        groupCache.set(jid, { data, time: Date.now() });
+        data.catch(() => groupCache.delete(jid));
+        return data;
+    };
+
+    Ditss.ev.on('groups.update', (updates) => updates.forEach(({ id }) => groupCache.delete(id)));
+    Ditss.ev.on('group-participants.update', ({ id }) => groupCache.delete(id));
+};
+
+const handleConnectionClose = (lastDisconnect) => {
+    const reason = lastDisconnect?.error?.output?.statusCode;
+    console.log(chalk.red(`Koneksi tertutup. Alasan: ${reason}`));
     if (FATAL_REASONS[reason]) {
         console.log(chalk.red(FATAL_REASONS[reason]));
-        process.exit(1);
+    } else if (reason === DisconnectReason.restartRequired) {
+        console.log(chalk.yellow('Restart diperlukan, Baileys menyambung ulang...'));
+    } else {
+        console.log(chalk.yellow('Baileys menyambung ulang otomatis...'));
+    }
+};
+
+const resolveSqliteDriver = () => {
+    if (process.versions.bun) {
+        return { name: 'bun:sqlite', module: require('bun:sqlite') };
+    }
+    try {
+        const nodeSqlite = require('node:sqlite');
+        return { name: 'node:sqlite', module: nodeSqlite };
+    } catch {
+        return null;
+    }
+};
+
+const createAuthState = async (sessionBasePath) => {
+    const dbPath = `${sessionBasePath}.db`;
+    mkdirSync(dirname(dbPath), { recursive: true });
+
+    const driver = resolveSqliteDriver();
+
+    if (typeof useSqliteAuthState === 'function' && driver) {
+        const candidateConfigs = [
+            { dbPath, driver: driver.name },
+            { dbPath, sqlite: driver.module },
+            { dbPath, Database: driver.module.Database || driver.module.DatabaseSync },
+            { dbPath },
+        ];
+
+        for (const opts of candidateConfigs) {
+            try {
+                const handle = await useSqliteAuthState(opts);
+                if (handle?.state && typeof handle?.saveCreds === 'function') {
+                    return {
+                        state: handle.state,
+                        saveCreds: handle.saveCreds,
+                        close: typeof handle.close === 'function' ? () => handle.close() : () => {},
+                    };
+                }
+            } catch {}
+        }
     }
 
-    console.log(chalk.yellow(RECONNECT_REASONS[reason] || `Menyambung ulang... (alasan: ${reason})`));
-    Ditss.ev.removeAllListeners();
-    setTimeout(connectToWhatsApp, RECONNECT_DELAY_MS);
+    if (typeof useMultiFileAuthState === 'function') {
+        const folderPath = `${sessionBasePath}_auth`;
+        mkdirSync(folderPath, { recursive: true });
+        console.log(chalk.yellow(`useSqliteAuthState tidak kompatibel dengan driver saat ini, fallback ke multi-file: ${folderPath}`));
+        const { state, saveCreds } = await useMultiFileAuthState(folderPath);
+        return {
+            state,
+            saveCreds,
+            close: () => {},
+        };
+    }
+
+    throw new Error('Tidak ada auth state SQLite/multi-file yang kompatibel untuk runtime ini.');
 };
 
 async function connectToWhatsApp() {
-    const { version } = await fetchLatestBaileysVersion();
-    const { state, saveCreds } = await useSQLiteAuthState('asuma_session', {
-        dbDir: './database/sessions',
-    });
+    if (!authHandle) {
+        authHandle = await createAuthState(init.session);
+    }
+    const { state, saveCreds } = authHandle;
     const logger = pino({ level: 'silent' });
 
     const Ditss = makeWASocket({
-        version,
         auth: {
             creds: state.creds,
             keys: makeCacheableSignalKeyStore(state.keys, logger),
         },
         logger,
         browser: Browsers.ubuntu('Chrome'),
+        autoConnect: false,
+        markOnlineOnConnect: false,
+        syncFullHistory: false,
+        shouldSyncHistoryMessage: ({ syncType }) => syncType !== proto.HistorySync.HistorySyncType.RECENT
+            && syncType !== proto.HistorySync.HistorySyncType.FULL,
+        getMessage: async (key) => messageStore.get(messageStoreKey(key)),
+        cachedGroupMetadata: async (jid) => {
+            const hit = groupCache.get(jid);
+            if (!hit || Date.now() - hit.time >= GROUP_CACHE_TTL_MS) return undefined;
+            return hit.data.catch(() => undefined);
+        },
     });
+    socket = Ditss;
+
+    setupGroupCache(Ditss);
 
     await setupBot(Ditss, null);
+
+    Ditss.ev.on('lid-mapping.update', ({ lid, pn }) => {
+        lidConverter.saveLid(lid, pn).catch(() => {});
+    });
 
     Ditss.public = true;
     Ditss.decodeJid = decodeJid;
@@ -171,7 +278,7 @@ async function connectToWhatsApp() {
         }
 
         if (connection === 'close') {
-            handleConnectionClose(Ditss, lastDisconnect);
+            handleConnectionClose(lastDisconnect);
         }
 
         if (connection === 'open') {
@@ -183,8 +290,13 @@ async function connectToWhatsApp() {
         }
     });
 
+    Ditss.ev.on('messaging-history.set', ({ messages }) => {
+        messages.forEach(rememberMessage);
+    });
+
     Ditss.ev.on('messages.upsert', async (chatUpdate) => {
         for (const mek of chatUpdate.messages) {
+            rememberMessage(mek);
             try {
                 await handleMessage(Ditss, mek, chatUpdate);
             } catch (error) {
@@ -194,14 +306,20 @@ async function connectToWhatsApp() {
     });
 
     Ditss.ev.on('creds.update', saveCreds);
+
+    await Ditss.connect();
 }
 
-setInterval(() => {
-    const usedMB = process.memoryUsage().rss / 1024 / 1024;
-    if (usedMB >= MAX_RAM_MB) {
-        console.warn(`⚠️ [Watchdog] Auto-Restart dipicu: Penggunaan RAM mencengangkan (${usedMB.toFixed(2)} MB)`);
-        process.exit(1);
+const shutdown = async () => {
+    if (socket) await socket.disconnect().catch(() => {});
+    if (authHandle) {
+        await authHandle.saveCreds();
+        authHandle.close();
     }
-}, WATCHDOG_INTERVAL_MS);
+    process.exit(0);
+};
+
+process.once('SIGINT', shutdown);
+process.once('SIGTERM', shutdown);
 
 connectToWhatsApp().catch((err) => console.error(chalk.red('Fatal error:'), err));
