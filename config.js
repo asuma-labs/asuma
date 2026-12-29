@@ -5,11 +5,11 @@ import { fileURLToPath } from 'url';
 export const config = {
     prefa: ['!', '.', ',', '🐤', '🗿'],
     owner: ['6281513607731', '447920601019'],
-    thumbnail: "https://raw.githubusercontent.com/WJayadana/WJayadana/refs/heads/main/Thumbnail.png",
+    thumbnail: "https://raw.githubusercontent.com",
     name: "Asuma Bot",
     version: "1.0",
-    redsw: true,
-    redswrc: true,
+    redsw: false,
+    redswrc: false,
     // API Fetcher
     fetchApi: async function(endpoint, options = {}) {
         try {
@@ -63,7 +63,7 @@ export const config = {
 };
 
 export const init = {
-    session: "./session",
+    session: "./sessions/session",
     customPair: "ASUMA"
 };
 
